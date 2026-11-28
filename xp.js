@@ -18,6 +18,7 @@ const TRY_REWARDS = {
   minislam:   { name: 'MiniSlam',   xp: 50 },
   minisoccer: { name: 'MiniSoccer', xp: 25 },
   beatthereveal: { name: 'Beat the Reveal', xp: 250 },
+  skiiyee: { name: 'Skiiyee', xp: 100 },
 };
 const LOCAL_KEY = 'ameetgames.xp.v1';
 const EMULATOR = location.hostname === 'localhost' && new URLSearchParams(location.search).has('emulator');

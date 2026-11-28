@@ -30,3 +30,13 @@ footer a { color: #444; }
 .legal .updated { color: #777; font-size: 13px; text-align: center; margin-top: 0; }
 .legal a { color: #1d4ed8; }
 footer br + a, footer a + a { margin-top: 6px; }
+/* cards wiggle left and right on hover */
+.game img { transition: box-shadow .2s; }
+.game:hover, .game:focus-visible { animation: card-wiggle .9s ease-in-out infinite; }
+.game:hover img { box-shadow: 0 8px 18px rgba(0,0,0,.25); }
+@keyframes card-wiggle {
+  0%, 100% { transform: rotate(0deg) scale(1.03); }
+  25% { transform: rotate(-2deg) scale(1.03); }
+  75% { transform: rotate(2deg) scale(1.03); }
+}
+@media (prefers-reduced-motion: reduce) { .game:hover, .game:focus-visible { animation: none; } }

@@ -1,0 +1,3 @@
+# This site is private. No crawling, indexing, archiving or AI training.
+User-agent: *
+Disallow: /

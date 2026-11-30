@@ -109,14 +109,8 @@ function gateHtml(saltB64) {
   const $ = id => document.getElementById(id);
   const msg = t => { $('msg').textContent = t; };
   const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
-  function idb(mode, fn) {
-    return new Promise((res, rej) => {
-      const r = indexedDB.open('vault-key', 1);
-      r.onupgradeneeded = () => r.result.createObjectStore('k');
-      r.onerror = () => rej(r.error);
-      r.onsuccess = () => { const tx = r.result.transaction('k', mode); const q = fn(tx.objectStore('k')); tx.oncomplete = () => res(q && q.result); tx.onerror = () => rej(tx.error); };
-    });
-  }
+  // Clear any unlock saved by an older version of this page.
+  try { indexedDB.deleteDatabase('vault-key'); } catch (e) {}
   async function derive(pw) {
     const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
     const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: b64(SALT), iterations: ITER, hash: 'SHA-256' }, base, 256);
@@ -127,29 +121,23 @@ function gateHtml(saltB64) {
     const buf = new Uint8Array(await r.arrayBuffer());
     await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(0, 12) }, key, buf.slice(12));
   }
-  async function startWorker() {
-    const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
-    await navigator.serviceWorker.ready;
-    if (reg.active) reg.active.postMessage('reset');
-  }
-  async function enter() {
-    await startWorker();
-    location.reload();
+  async function handOver(key) {
+    await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    const reg = await navigator.serviceWorker.ready;
+    await new Promise((res, rej) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => res();
+      reg.active.postMessage({ unlock: key }, [ch.port2]);
+      setTimeout(() => rej(new Error('worker')), 5000);
+    });
   }
   if (!('serviceWorker' in navigator) || !window.crypto || !crypto.subtle) {
     msg('This browser can\\'t open this site. Try a recent Chrome, Edge, Firefox or Safari (not a private window).');
     $('go').disabled = true;
     return;
   }
-  // Already unlocked on this browser?
-  idb('readonly', s => s.get('key')).then(async key => {
-    if (!key) return;
-    if (navigator.serviceWorker.controller && sessionStorage.getItem('vault-tried') === location.pathname) {
-      msg('Page not found.'); sessionStorage.removeItem('vault-tried'); return;
-    }
-    sessionStorage.setItem('vault-tried', location.pathname);
-    try { await enter(); } catch (e) { msg('Something went wrong. Refresh to try again.'); }
-  }).catch(() => {});
+  if (sessionStorage.getItem('vault-opened') === location.pathname) { msg('Page not found.'); }
+  sessionStorage.removeItem('vault-opened');
   $('f').addEventListener('submit', async e => {
     e.preventDefault();
     const pw = $('pw').value;
@@ -158,11 +146,11 @@ function gateHtml(saltB64) {
     try { key = await derive(pw); await check(key); }
     catch (err) { msg('Wrong password.'); $('go').disabled = false; $('pw').select(); return; }
     try {
-      await idb('readwrite', s => s.put(key, 'key'));
-      sessionStorage.setItem('vault-tried', location.pathname);
       msg('Opening...');
-      await enter();
-    } catch (err) { msg('This browser blocked the site from saving the unlock (private window?).'); $('go').disabled = false; }
+      await handOver(key);
+      sessionStorage.setItem('vault-opened', location.pathname);
+      location.reload();
+    } catch (err) { msg('This browser blocked the site from opening (private window?). Try a normal window.'); $('go').disabled = false; }
   });
 })();
 </script>
@@ -171,44 +159,41 @@ function gateHtml(saltB64) {
 `;
 }
 
-const SW = `/* Decrypts this site's files in the browser after the password has been entered. */
+const SW = `/* Decrypts this site's files in the browser after the password has been entered.
+   The key is kept only in this worker's memory and is never saved. A fresh visit to the site
+   (address bar, bookmark, new session) always asks for the password again. */
 const STATIC = new Set(['/sw.js', '/robots.txt']);
-let keyP = null, manP = null;
+let key = null, manP = null, ticket = 0;
 
 self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
-self.addEventListener('message', e => { if (e.data === 'reset') { keyP = null; manP = null; } });
+self.addEventListener('activate', e => e.waitUntil((async () => {
+  try { indexedDB.deleteDatabase('vault-key'); } catch (err) {}   // remove unlocks saved by older versions
+  await self.clients.claim();
+})()));
+self.addEventListener('message', e => {
+  if (e.data && e.data.unlock) {
+    key = e.data.unlock; manP = null;
+    ticket = Date.now() + 15000;            // lets the page reload once into the site
+    if (e.ports[0]) e.ports[0].postMessage('ok');
+  }
+});
 
-function loadKey() {
-  return new Promise(res => {
-    const r = indexedDB.open('vault-key', 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('k');
-    r.onerror = () => res(null);
-    r.onsuccess = () => {
-      try { const q = r.result.transaction('k', 'readonly').objectStore('k').get('key'); q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); }
-      catch (e) { res(null); }
-    };
-  });
-}
-async function getKey() {
-  if (!keyP) keyP = loadKey();
-  const k = await keyP;
-  if (!k) keyP = null;
-  return k;
-}
-async function openBlob(key, buf) {
+async function openBlob(k, buf) {
   const b = new Uint8Array(buf);
-  return crypto.subtle.decrypt({ name: 'AES-GCM', iv: b.slice(0, 12) }, key, b.slice(12));
+  return crypto.subtle.decrypt({ name: 'AES-GCM', iv: b.slice(0, 12) }, k, b.slice(12));
 }
-function getManifest(key) {
+function getManifest(k) {
   if (!manP) {
     manP = (async () => {
       const r = await fetch('/vault/0.bin', { cache: 'no-cache' });
       if (!r.ok) throw new Error('manifest');
-      return JSON.parse(new TextDecoder().decode(await openBlob(key, await r.arrayBuffer())));
-    })().catch(e => { manP = null; throw e; });
+      return JSON.parse(new TextDecoder().decode(await openBlob(k, await r.arrayBuffer())));
+    })().catch(err => { manP = null; throw err; });
   }
   return manP;
+}
+function sameSiteReferrer(req) {
+  try { return !!req.referrer && new URL(req.referrer).origin === location.origin; } catch (err) { return false; }
 }
 
 self.addEventListener('fetch', e => {
@@ -219,20 +204,24 @@ self.addEventListener('fetch', e => {
 });
 
 async function serve(req, u) {
-  const key = await getKey();
   if (!key) return fetch(req);
+  if (req.mode === 'navigate') {
+    // A page load is allowed only right after unlocking, or from a link inside the unlocked site.
+    const fresh = Date.now() < ticket;
+    if (fresh) ticket = 0;
+    else if (!sameSiteReferrer(req) || req.referrer.endsWith('/sw.js')) { key = null; manP = null; return fetch(req); }
+  }
   let man;
-  try { man = await getManifest(key); } catch (e) { return fetch(req); }
+  try { man = await getManifest(key); } catch (err) { return fetch(req); }
   let p = decodeURIComponent(u.pathname).replace(/^\\/+/, '');
   if (p === '' || p.endsWith('/')) p += 'index.html';
-  let f = man.files[p];
+  const f = man.files[p];
   if (!f && man.files[p + '/index.html']) return Response.redirect(u.origin + u.pathname + '/' + u.search, 301);
   if (!f) return fetch(req);
   const r = await fetch('/vault/' + f.id + '.bin');
   if (!r.ok) return fetch(req);
   let body;
-  try { body = await openBlob(key, await r.arrayBuffer()); }
-  catch (e) { manP = null; return fetch(req); }
+  try { body = await openBlob(key, await r.arrayBuffer()); } catch (err) { manP = null; return fetch(req); }
   return new Response(body, { headers: { 'Content-Type': f.type, 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow' } });
 }
 `;
